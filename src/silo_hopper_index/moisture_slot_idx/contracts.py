@@ -56,16 +56,20 @@ class HopperIndexDoc:
     historical_completion: float
     epoch_id: int
     config_hash: str
+    is_early_strength: bool = False
 
     def terms(self) -> Tuple[str, ...]:
         """Return inverted index term keys associated with this hopper."""
-        return (
+        terms = [
             f"grade:{self.canonical_grade}",
             f"moisture:{self.moisture_tier}",
             f"flow:{self.flow_bucket}",
             f"berth:{self.berth_lane}",
             f"silo:{self.silo_id}",
-        )
+        ]
+        if self.is_early_strength:
+            terms.append("grade_attr:EARLY_STRENGTH")
+        return tuple(terms)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize indexed hopper document to dictionary."""
@@ -88,6 +92,7 @@ class HopperIndexDoc:
             "historical_completion": self.historical_completion,
             "epoch_id": self.epoch_id,
             "config_hash": self.config_hash,
+            "is_early_strength": self.is_early_strength,
         }
 
 

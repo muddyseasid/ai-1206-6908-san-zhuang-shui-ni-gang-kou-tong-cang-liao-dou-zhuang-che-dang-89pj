@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Mapping, Tuple
+from typing import Any, Mapping, Optional, Tuple
 
 
 @dataclass(frozen=True)
@@ -44,6 +44,10 @@ class BerthSearchQuery:
     window_start: int
     window_end: int
     top_k: int = 5
+    # Early-strength (早强) orders may only be assigned to hoppers physically
+    # holding early-strength material. Non-early orders accept both, but ordinary
+    # material is never silently promoted to an early-strength slot.
+    early_strength_required: bool = False
 
 
 @dataclass(frozen=True)
@@ -65,6 +69,13 @@ class RetrievedHopperHit:
     vector_rank: int
     ips_rank: int
     epoch_id: int
+    # Outage/risk adjudication surfaced on the search receipt. A hit can be a
+    # schedulable offline-probe hopper, but the dispatcher sees its risk band and
+    # which readings are missing rather than a fabricated default.
+    sensor_offline: bool = False
+    risk_level: str = "RISK_NONE"
+    missing_fields: Tuple[str, ...] = field(default_factory=tuple)
+    is_early_strength: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize retrieved candidate hit into JSON-friendly dictionary."""
@@ -84,6 +95,10 @@ class RetrievedHopperHit:
             "vector_rank": self.vector_rank,
             "ips_rank": self.ips_rank,
             "epoch_id": self.epoch_id,
+            "sensor_offline": self.sensor_offline,
+            "risk_level": self.risk_level,
+            "missing_fields": list(self.missing_fields),
+            "is_early_strength": self.is_early_strength,
         }
 
 
@@ -107,6 +122,11 @@ class BerthSearchResult:
     cache_hit: bool
     hits: Tuple[RetrievedHopperHit, ...] = field(default_factory=tuple)
     excluded: Tuple[ExclusionRecord, ...] = field(default_factory=tuple)
+    # Hoppers surviving every hard gate (OOD / baghouse headroom / early-strength)
+    # before the recommendation quota is applied.
+    pre_quota_candidate_count: int = 0
+    # Receipt-level aggregate risk; None for non-OK / empty statuses.
+    risk_summary: Optional[dict[str, Any]] = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize search result payload."""
@@ -117,6 +137,8 @@ class BerthSearchResult:
             "config_hash": self.config_hash,
             "cache_hit": self.cache_hit,
             "hit_count": len(self.hits),
+            "pre_quota_candidate_count": self.pre_quota_candidate_count,
+            "risk_summary": self.risk_summary,
             "hits": [h.to_dict() for h in self.hits],
             "excluded": [
                 {"hopper_id": e.hopper_id, "reason_code": e.reason_code, "detail": e.detail}

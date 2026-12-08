@@ -1,0 +1,84 @@
+{
+  "stream_batch_id": "DELTA-20261208-OUTAGE",
+  "scenario": "water-probe offline; remaining readings adjudicate schedulability",
+  "events": [
+    {
+      "event_id": "EV-OUT-01",
+      "seq_no": 201,
+      "op": "UPSERT",
+      "hopper_id": "S06-H01",
+      "silo_id": "SILO-06",
+      "spout_code": "SP-W1",
+      "berth_lane": "WEST-1",
+      "cement_grade_raw": "复合42.5",
+      "moisture_pct": "N/A",
+      "dew_margin_c": "未知",
+      "discharge_tph": 203.0,
+      "baghouse_dp_kpa": 1.31,
+      "silo_head_m": 18.2,
+      "window_start": 720,
+      "window_end": 780,
+      "historical_rank": 5,
+      "historical_completion": 0.92
+    },
+    {
+      "event_id": "EV-OUT-02",
+      "seq_no": 202,
+      "op": "UPSERT",
+      "hopper_id": "S06-H02",
+      "silo_id": "SILO-06",
+      "spout_code": "SP-W2",
+      "berth_lane": "WEST-2",
+      "cement_grade_raw": "P.C 42.5",
+      "moisture_pct": "缺测",
+      "dew_margin_c": null,
+      "discharge_tph": 196.0,
+      "baghouse_dp_kpa": 2.55,
+      "silo_head_m": 16.5,
+      "window_start": 720,
+      "window_end": 780,
+      "historical_rank": 7,
+      "historical_completion": 0.88
+    },
+    {
+      "event_id": "EV-OUT-03",
+      "seq_no": 203,
+      "op": "UPSERT",
+      "hopper_id": "S06-H03",
+      "silo_id": "SILO-06",
+      "spout_code": "SP-W3",
+      "berth_lane": "WEST-3",
+      "cement_grade_raw": "PO 42.5R",
+      "moisture_pct": "待定",
+      "dew_margin_c": "暂无",
+      "discharge_tph": 211.0,
+      "baghouse_dp_kpa": 1.28,
+      "silo_head_m": 18.8,
+      "window_start": 720,
+      "window_end": 780,
+      "historical_rank": 3,
+      "historical_completion": 0.95
+    }
+  ],
+  "queries": [
+    {
+      "query_id": "Q-PC425-WEST-OFFLINE",
+      "cement_grade_raw": "复合42.5",
+      "preferred_berth": "WEST-1",
+      "min_tph": 150.0,
+      "max_moisture_pct": 0.60,
+      "window_start": 800,
+      "window_end": 860
+    },
+    {
+      "query_id": "Q-EARLY-PO425-WEST",
+      "cement_grade_raw": "PO 42.5R",
+      "preferred_berth": "WEST-3",
+      "min_tph": 150.0,
+      "max_moisture_pct": 0.60,
+      "window_start": 800,
+      "window_end": 860,
+      "early_strength_required": true
+    }
+  ]
+}

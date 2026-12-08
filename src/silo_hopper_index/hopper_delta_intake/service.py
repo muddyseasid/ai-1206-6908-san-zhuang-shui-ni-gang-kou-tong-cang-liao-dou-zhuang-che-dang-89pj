@@ -17,6 +17,7 @@ from .contracts import (
     MetricState,
     RawDeltaPayload,
 )
+from .journal import DeltaEventJournal
 
 _GRADE_TOKEN_RE = re.compile(r"(?<!\d)[·.\s_\-]+|[·.\s_\-]+(?!\d)")
 _STANDARD_GRADE_RE = re.compile(r"^(PO|PC|PSA|PF|PP)(32\.5|42\.5|52\.5|62\.5)$")
@@ -29,6 +30,24 @@ def normalize_alias_key(raw_token: str) -> str:
     if compact.endswith("R") and _STANDARD_GRADE_RE.match(compact[:-1]):
         compact = compact[:-1]
     return compact
+
+
+def detect_early_strength(raw_token: str) -> bool:
+    """Detect the early-strength (早强) marker without losing it to alias merging.
+
+    The alias DSU collapses e.g. ``PO 42.5R`` onto ``PO42.5`` so that ordinary and
+    early-strength variants share a base grade. Dispatch still needs the physical
+    early-strength fact, so it is captured here from the raw surface form before
+    canonicalization. A trailing ``R`` on a standard grade code, or the explicit
+    早强 token, marks the material as early-strength.
+    """
+    if not raw_token:
+        return False
+    token = raw_token.strip().upper()
+    if "早强" in token:
+        return True
+    compact = _GRADE_TOKEN_RE.sub("", token)
+    return bool(compact.endswith("R") and _STANDARD_GRADE_RE.match(compact[:-1]))
 
 
 def parse_nullable_metric(
@@ -152,6 +171,7 @@ class HopperDeltaIntakeService:
         self,
         alias_groups: Optional[Sequence[Sequence[str]]] = None,
         null_sentinels: FrozenSet[str] = DEFAULT_NULL_SENTINELS,
+        event_journal: Optional[DeltaEventJournal] = None,
     ) -> None:
         default_groups: Tuple[Tuple[str, ...], ...] = (
             ("PO42.5", "P.O 42.5", "P·O42.5", "PO 42.5R", "普硅42.5", "42.5普通硅酸盐"),
@@ -162,6 +182,9 @@ class HopperDeltaIntakeService:
         self._alias_dsu = GradeAliasDisjointSet(alias_groups or default_groups)
         self._null_sentinels = null_sentinels
         self._seen_digests: Dict[str, str] = {}
+        # Durable journal makes duplicate/conflict adjudication restart-safe.
+        # When absent the service keeps its original in-memory-only behavior.
+        self._event_journal = event_journal
 
     @property
     def alias_dsu(self) -> GradeAliasDisjointSet:
@@ -176,7 +199,12 @@ class HopperDeltaIntakeService:
         """Clear seen event digests for isolated replay."""
         self._seen_digests.clear()
 
-    def _compute_digest(self, payload: RawDeltaPayload, canonical_grade: str) -> str:
+    def _compute_digest(
+        self,
+        payload: RawDeltaPayload,
+        canonical_grade: str,
+        is_early_strength: bool = False,
+    ) -> str:
         canonical_map = {
             "event_id": payload.event_id,
             "seq_no": payload.seq_no,
@@ -186,6 +214,7 @@ class HopperDeltaIntakeService:
             "spout_code": payload.spout_code,
             "berth_lane": payload.berth_lane,
             "canonical_grade": canonical_grade,
+            "is_early_strength": is_early_strength,
             "moisture_pct": str(payload.moisture_pct),
             "dew_margin_c": str(payload.dew_margin_c),
             "discharge_tph": str(payload.discharge_tph),
@@ -237,8 +266,15 @@ class HopperDeltaIntakeService:
                 continue
 
             canonical_grade = self._alias_dsu.canonical(payload.cement_grade_raw)
-            digest = self._compute_digest(payload, canonical_grade)
+            is_early_strength = detect_early_strength(payload.cement_grade_raw)
+            digest = self._compute_digest(payload, canonical_grade, is_early_strength)
+            # Restart-safe adjudication: prefer the durable journal, fall back to
+            # the in-process cache. A conflicting digest is quarantined and the
+            # previously accepted reading is left untouched.
             prior_digest = self._seen_digests.get(payload.event_id)
+            journal_row = self._event_journal.lookup(payload.event_id) if self._event_journal else None
+            if journal_row is not None:
+                prior_digest = journal_row.content_digest
             if prior_digest is not None:
                 if prior_digest == digest:
                     duplicates.append(payload.event_id)
@@ -248,7 +284,10 @@ class HopperDeltaIntakeService:
                             event_id=payload.event_id,
                             hopper_id=payload.hopper_id,
                             reason_code="ERR_CONFLICTING_DELTA",
-                            detail="duplicate event_id carries conflicting payload digest",
+                            detail=(
+                                "duplicate event_id carries conflicting payload digest"
+                                + (" (persisted journal)" if journal_row is not None else "")
+                            ),
                         )
                     )
                 continue
@@ -291,30 +330,41 @@ class HopperDeltaIntakeService:
 
             self._seen_digests[payload.event_id] = digest
             op_typed: DeltaOp = payload.op  # type: ignore[assignment]
-            accepted.append(
-                HopperDeltaRecord(
-                    event_id=payload.event_id,
-                    seq_no=payload.seq_no,
-                    op=op_typed,
-                    hopper_id=payload.hopper_id,
-                    silo_id=payload.silo_id or "SILO-UNKNOWN",
-                    spout_code=payload.spout_code or "SP-UNKNOWN",
-                    berth_lane=payload.berth_lane or "BERTH-UNKNOWN",
-                    canonical_grade=canonical_grade,
-                    raw_grade=payload.cement_grade_raw,
-                    moisture_pct=moisture_val,
-                    dew_margin_c=dew_val,
-                    discharge_tph=tph_val,
-                    baghouse_dp_kpa=dp_val if dp_val is not None else 1.3,
-                    silo_head_m=head_val if head_val is not None else 15.0,
-                    window_start=payload.window_start,
-                    window_end=payload.window_end,
-                    historical_rank=max(1, payload.historical_rank),
-                    historical_completion=max(0.0, min(1.0, payload.historical_completion)),
-                    content_digest=digest,
-                    missing_fields=tuple(missing_fields),
-                )
+            record = HopperDeltaRecord(
+                event_id=payload.event_id,
+                seq_no=payload.seq_no,
+                op=op_typed,
+                hopper_id=payload.hopper_id,
+                silo_id=payload.silo_id or "SILO-UNKNOWN",
+                spout_code=payload.spout_code or "SP-UNKNOWN",
+                berth_lane=payload.berth_lane or "BERTH-UNKNOWN",
+                canonical_grade=canonical_grade,
+                raw_grade=payload.cement_grade_raw,
+                moisture_pct=moisture_val,
+                dew_margin_c=dew_val,
+                discharge_tph=tph_val,
+                baghouse_dp_kpa=dp_val if dp_val is not None else 1.3,
+                silo_head_m=head_val if head_val is not None else 15.0,
+                window_start=payload.window_start,
+                window_end=payload.window_end,
+                historical_rank=max(1, payload.historical_rank),
+                historical_completion=max(0.0, min(1.0, payload.historical_completion)),
+                content_digest=digest,
+                missing_fields=tuple(missing_fields),
+                is_early_strength=is_early_strength,
             )
+            accepted.append(record)
+            if self._event_journal is not None:
+                # INSERT OR IGNORE: a restart replay can never overwrite an
+                # already-received reading for the same event_id.
+                self._event_journal.record_accepted(
+                    event_id=payload.event_id,
+                    hopper_id=payload.hopper_id,
+                    content_digest=digest,
+                    canonical_grade=canonical_grade,
+                    is_early_strength=is_early_strength,
+                    seq_no=payload.seq_no,
+                )
 
         return IntakeBatchSummary(
             accepted=tuple(accepted),

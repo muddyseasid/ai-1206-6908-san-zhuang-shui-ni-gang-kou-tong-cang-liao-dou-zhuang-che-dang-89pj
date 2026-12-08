@@ -25,3 +25,16 @@
 - `EXCLUDED_CLOG_ARCH` / `EXCLUDED_CAKING_BLOCK` / `EXCLUDED_BAGHOUSE_FAULT` / `EXCLUDED_WINDOW_CONFLICT` / `EXCLUDED_WET_MOISTURE`
 - `ERR_OOD_VEHICLE_TELEMETRY` / `ERR_OOD_DEW_CONDENSATION_RISK` / `ERR_STALE_EPOCH_VERSION`
 - `STALE_CONFIG_HASH` / `EMPTY_CANDIDATE_POOL` / `EVAL_EMPTY_POOL` / `EVAL_NO_POSITIVES` / `EVAL_EMPTY_BOTH`
+
+## 5. 含水探头失联调度契约（不填默认值）
+- **失联定义**：`moisture_pct` 或 `dew_margin_c` 任一为 `None`（含全部空值哨兵）即判 `SENSOR_UNKNOWN`，二者名称进入 `missing_fields`，评分与检索全链路保留 `None`，禁止以 `0.5/4.0` 等默认值替代。
+- **剩余读数评估**：失联料斗仅基于仍可信的 `discharge_tph`、`baghouse_dp_kpa`、`silo_head_m` 计算部分特征 OOD 能量（缺失特征不参与 z-score，分母为实际观测特征数），结合除尘差压余量与料位判定可安排性。
+- **风险等级（检索回执必含）**：
+  - `RISK_LOW`：失联但剩余读数贴近 Welford 基线、差压余量充足、料位正常，可安排。
+  - `RISK_MEDIUM`：剩余读数 OOD 能量超过中档门限但未触发硬门，或低料位导致结块滞留时间不可观测。
+  - `RISK_HIGH`：触发任一硬门（分布外或差压余量不足），不可安排。
+  - `RISK_NONE`：探头在线料斗的默认等级。
+- **两阶段检索（先剔除、再取名额）**：先执行硬门——`EXCLUDED_OOD_REMAINING_READINGS`（剩余读数分布外）与 `EXCLUDED_BAGHOUSE_HEADROOM`（`baghouse_dp_block_kpa - baghouse_dp_kpa < min_baghouse_headroom_kpa`），再对存活候选执行 RRF 排序并按 `top_k` 取推荐名额；回执 `pre_quota_candidate_count` 为硬门后、名额前的候选数，`risk_summary` 给出各风险档计数与 `worst_risk_level`。
+- **早强订单标号约束**：早强标记（标号 `R` 后缀或含「早强」词元）独立于基础标号保留为 `is_early_strength`，不被并查集别名归一吞掉。`early_strength_required=true` 的订单只能命中 `is_early_strength=true` 的料斗，否则记 `EXCLUDED_EARLY_STRENGTH_MISMATCH`；普通订单不做此限制。
+- **重启幂等与冲突隔离**：已接收 `event_id` 与内容摘要持久化于 SQLite `delta_event_journal`。重启后同编号重试，内容一致则幂等跳过；内容不同则隔离为 `ERR_CONFLICTING_DELTA` 且 `INSERT OR IGNORE` 保证已接收读数绝不被覆盖。
+- **部分特征评分**：`LoadCandidateSample` 的 `moisture_pct`/`dew_margin_c` 为 `Optional[float]`；评分卡输出 `sensor_offline` 与 `missing_features`，OOD 能量仅按观测特征计算，全部特征缺失时返回 `ERR_OOD_NO_OBSERVABLE_FEATURES`。

@@ -96,6 +96,10 @@ class HopperDeltaRecord:
     historical_completion: float
     content_digest: str
     missing_fields: Tuple[str, ...] = ()
+    # Early-strength (早强) marker preserved independently of the base canonical
+    # grade: alias DSU strips the R suffix for grade merging, but dispatch must
+    # still know the hopper physically holds early-strength cement.
+    is_early_strength: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize normalized delta record into a plain dictionary."""
@@ -120,6 +124,7 @@ class HopperDeltaRecord:
             "historical_completion": self.historical_completion,
             "content_digest": self.content_digest,
             "missing_fields": list(self.missing_fields),
+            "is_early_strength": self.is_early_strength,
         }
 
 

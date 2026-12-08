@@ -119,14 +119,25 @@ class SiloLoadScorerService:
         """Return frozen Welford statistics per feature."""
         return {name: stat.snapshot() for name, stat in self._stats.items()}
 
-    def _compute_ood_energy(self, zscores: Sequence[Tuple[str, float]], sample: LoadCandidateSample) -> Tuple[float, str]:
+    def _compute_ood_energy(
+        self,
+        zscores: Sequence[Tuple[str, float]],
+        sample: LoadCandidateSample,
+    ) -> Tuple[float, str]:
         if any(not math.isfinite(val) for _, val in zscores):
             return float("inf"), "ERR_NONFINITE_TELEMETRY"
-        if sample.discharge_tph < 0.0 or sample.moisture_pct < 0.0 or sample.baghouse_dp_kpa < 0.0:
+        if sample.discharge_tph < 0.0 or sample.baghouse_dp_kpa < 0.0:
             return 99.0, "ERR_OOD_NEGATIVE_PHYSICAL_SENSOR"
-        if sample.dew_margin_c < 0.0:
+        if sample.moisture_pct is not None and sample.moisture_pct < 0.0:
+            return 99.0, "ERR_OOD_NEGATIVE_PHYSICAL_SENSOR"
+        if sample.dew_margin_c is not None and sample.dew_margin_c < 0.0:
             return 50.0 + abs(sample.dew_margin_c), "ERR_OOD_DEW_CONDENSATION_RISK"
-        mean_sq_z = sum(z * z for _, z in zscores) / max(1, len(zscores))
+        if not zscores:
+            # Every feature missing: no evidence to validate, reject as unassessable.
+            return float("inf"), "ERR_OOD_NO_OBSERVABLE_FEATURES"
+        # Mean squared z over the features actually observed; dark-probe features
+        # are excluded rather than imputed, so the energy is never diluted by defaults.
+        mean_sq_z = sum(z * z for _, z in zscores) / len(zscores)
         if mean_sq_z > self._policy.ood_energy_threshold:
             return mean_sq_z, "ERR_OOD_VEHICLE_TELEMETRY"
         return mean_sq_z, ""
@@ -150,7 +161,12 @@ class SiloLoadScorerService:
         zscores: List[Tuple[str, float]] = []
         raw_logit = 0.25  # prior operational bias
         for name in DEFAULT_FEATURE_ORDER:
-            z = self._stats[name].standardize(features[name])
+            value = features[name]
+            if value is None:
+                # Water-probe outage: skip the feature entirely instead of
+                # fabricating a default reading. No z-score, no logit contribution.
+                continue
+            z = self._stats[name].standardize(value)
             zscores.append((name, z))
             raw_logit += _FEATURE_WEIGHTS[name] * z
 
@@ -171,6 +187,8 @@ class SiloLoadScorerService:
             rejection_reason=ood_reason,
             zscores=tuple(zscores),
             is_padded=False,
+            sensor_offline=sample.sensor_offline,
+            missing_features=sample.missing_features,
         )
 
     def score_batch(self, batch: Sequence[LoadCandidateSample]) -> Tuple[LoadScoreCard, ...]:

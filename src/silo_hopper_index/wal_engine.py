@@ -49,6 +49,17 @@ CREATE TABLE IF NOT EXISTS config_invalidations (
     affected_modules TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS delta_event_journal (
+    event_id TEXT PRIMARY KEY,
+    hopper_id TEXT NOT NULL,
+    content_digest TEXT NOT NULL,
+    canonical_grade TEXT NOT NULL,
+    is_early_strength INTEGER NOT NULL,
+    seq_no INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 """
 
 

@@ -48,6 +48,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_search.add_argument("--min-tph", type=float, default=160.0, help="Minimum discharge flow rate (tph)")
     p_search.add_argument("--start", type=int, default=480, help="Window start minute (inclusive)")
     p_search.add_argument("--end", type=int, default=540, help="Window end minute (exclusive)")
+    p_search.add_argument(
+        "--early-strength",
+        action="store_true",
+        help="Restrict to hoppers physically holding early-strength (早强, R-suffix) cement",
+    )
 
     p_rb = sub.add_parser("rollback", help="Roll back active epoch pointer to prior healthy epoch")
     p_rb.add_argument("--expected-version", type=int, required=True, help="Current optimistic-lock version_seq")
@@ -107,6 +112,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "min_tph": args.min_tph,
                 "window_start": args.start,
                 "window_end": args.end,
+                "early_strength_required": args.early_strength,
             }
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))

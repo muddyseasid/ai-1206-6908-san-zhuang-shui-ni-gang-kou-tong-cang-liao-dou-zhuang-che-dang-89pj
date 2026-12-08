@@ -11,13 +11,16 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 from .clog_abort_revoker.contracts import RevocationDecision
 from .clog_abort_revoker.service import ClogAbortRevokerService, aggregate_non_overlapping_minutes, validate_half_open_slot
 from .hopper_delta_intake.contracts import IntakeBatchSummary
-from .hopper_delta_intake.service import HopperDeltaIntakeService
+from .hopper_delta_intake.journal import DeltaEventJournal
+from .hopper_delta_intake.service import HopperDeltaIntakeService, detect_early_strength
 from .hopper_epoch_vault.contracts import ConfigPropagationReport, EpochPointerState, StaleEpochConflictError
 from .hopper_epoch_vault.service import HopperEpochVaultService, compute_policy_config_hash
 from .hopper_quality_eval.contracts import EvalWorkloadReport, QueryJudgmentSpec
 from .hopper_quality_eval.service import HopperQualityEvalService
 from .moisture_slot_idx.contracts import MoistureIndexPolicy
 from .moisture_slot_idx.service import MoistureSlotIndexService
+from .sensor_outage_guard.contracts import OutageGuardPolicy
+from .sensor_outage_guard.service import SensorOutageGuardService
 from .silo_index_ledger.contracts import LedgerExportReceipt
 from .silo_index_ledger.service import SiloIndexLedgerService
 from .silo_load_scorer.contracts import LoadCandidateSample, ScorerPolicy
@@ -51,7 +54,11 @@ class SiloDispatchPipeline:
         self._policy_version = str(self._policy_dict.get("policy_version", "1.0"))
 
         self.wal = WalStorageEngine(resolved_db)
-        self.intake = HopperDeltaIntakeService(alias_groups=self._policy_dict.get("grade_alias_groups"))
+        self.event_journal = DeltaEventJournal(self.wal)
+        self.intake = HopperDeltaIntakeService(
+            alias_groups=self._policy_dict.get("grade_alias_groups"),
+            event_journal=self.event_journal,
+        )
         self.moisture_idx = MoistureSlotIndexService(
             MoistureIndexPolicy.from_policy_dict(self._policy_dict, self._config_hash)
         )
@@ -66,6 +73,13 @@ class SiloDispatchPipeline:
         self.scorer = SiloLoadScorerService(
             ScorerPolicy.from_policy_dict(self._policy_dict, self._config_hash)
         )
+        # Outage guard reuses the scorer's frozen Welford baseline so OOD energy
+        # over the remaining readings is consistent with load scoring.
+        self.outage_guard = SensorOutageGuardService(
+            OutageGuardPolicy.from_policy_dict(self._policy_dict, self._config_hash),
+            stats_provider=self.scorer.stats_snapshot,
+        )
+        self.searcher.bind_outage_guard(self.outage_guard)
         self.ledger = SiloIndexLedgerService(self.wal, active_config_hash=self._config_hash)
         self.vault = HopperEpochVaultService(
             self.wal,
@@ -185,6 +199,9 @@ class SiloDispatchPipeline:
             policy_dict=self._policy_dict,
         )
         self.scorer.update_policy(ScorerPolicy.from_policy_dict(self._policy_dict, self._config_hash))
+        self.outage_guard.update_policy(
+            OutageGuardPolicy.from_policy_dict(self._policy_dict, self._config_hash)
+        )
         rebuilt_seg = self.moisture_idx.rebuild_epoch_from_current(ptr.active_epoch_id)
         return {
             "propagation": prop.to_dict(),
@@ -201,6 +218,9 @@ class SiloDispatchPipeline:
         ptr = self.active_pointer()
         raw_grade = str(query_dict.get("cement_grade_raw", query_dict.get("canonical_grade", "PO42.5")))
         canonical_grade = self.intake.alias_dsu.canonical(raw_grade)
+        early_required = bool(
+            query_dict.get("early_strength_required", detect_early_strength(raw_grade))
+        )
         query = BerthSearchQuery(
             query_id=str(query_dict.get("query_id", "Q-LIVE")),
             canonical_grade=canonical_grade,
@@ -210,6 +230,7 @@ class SiloDispatchPipeline:
             window_start=int(query_dict.get("window_start", 480)),
             window_end=int(query_dict.get("window_end", 540)),
             top_k=int(query_dict.get("top_k", 5)),
+            early_strength_required=early_required,
         )
         lookup = self.moisture_idx.lookup_epoch(ptr.active_epoch_id)
         search_res: BerthSearchResult = self.searcher.search(query, lookup, self.revoker)
@@ -222,8 +243,10 @@ class SiloDispatchPipeline:
                     sample_id=f"{query.query_id}:{hit.hopper_id}",
                     hopper_id=hit.hopper_id,
                     discharge_tph=doc.discharge_tph,
-                    moisture_pct=doc.moisture_pct if doc.moisture_pct is not None else 0.5,
-                    dew_margin_c=doc.dew_margin_c if doc.dew_margin_c is not None else 4.0,
+                    # Preserve None for a dark probe: never fabricate default
+                    # moisture/dew-point values into the suitability score.
+                    moisture_pct=doc.moisture_pct,
+                    dew_margin_c=doc.dew_margin_c,
                     baghouse_dp_kpa=doc.baghouse_dp_kpa,
                     silo_head_m=doc.silo_head_m,
                 )
@@ -244,6 +267,9 @@ class SiloDispatchPipeline:
         specs: List[QueryJudgmentSpec] = []
         for item in query_items:
             raw_grade = str(item.get("cement_grade_raw", "PO42.5"))
+            early_required = bool(
+                item.get("early_strength_required", detect_early_strength(raw_grade))
+            )
             q = BerthSearchQuery(
                 query_id=str(item.get("query_id", "Q-EVAL")),
                 canonical_grade=self.intake.alias_dsu.canonical(raw_grade),
@@ -253,6 +279,7 @@ class SiloDispatchPipeline:
                 window_start=int(item.get("window_start", 480)),
                 window_end=int(item.get("window_end", 540)),
                 top_k=k,
+                early_strength_required=early_required,
             )
             res = self.searcher.search(q, lookup, self.revoker)
             relevant = frozenset(str(h).upper() for h in item.get("relevant_hoppers", ()))

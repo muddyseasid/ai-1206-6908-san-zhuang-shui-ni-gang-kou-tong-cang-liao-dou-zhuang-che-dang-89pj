@@ -8,6 +8,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from silo_hopper_index.clog_abort_revoker.contracts import HalfOpenSlot
 from silo_hopper_index.clog_abort_revoker.service import ClogAbortRevokerService, validate_half_open_slot
 from silo_hopper_index.moisture_slot_idx.contracts import HopperIndexDoc, SegmentLookupResult
+from silo_hopper_index.sensor_outage_guard.contracts import OutageAssessment
+from silo_hopper_index.sensor_outage_guard.service import SensorOutageGuardService
 
 from .contracts import (
     BerthSearchQuery,
@@ -40,8 +42,15 @@ def inverse_propensity_weight(historical_rank: int, propensity_floor: float = 0.
 class SpoutBerthSearchService:
     """Executes RRF-fused multi-path retrieval and enforces config_hash cache invalidation."""
 
-    def __init__(self, config: Optional[RRFSearchConfig] = None) -> None:
+    def __init__(
+        self,
+        config: Optional[RRFSearchConfig] = None,
+        outage_guard: Optional[SensorOutageGuardService] = None,
+    ) -> None:
         self._config = config or RRFSearchConfig()
+        # A no-argument guard preserves legacy behavior when the pipeline has not
+        # bound a Welford-backed guard yet (offline hoppers then band conservatively).
+        self._outage_guard = outage_guard or SensorOutageGuardService()
         self._query_cache: Dict[Tuple[int, str, str], BerthSearchResult] = {}
         self._invalidated_count = 0
 
@@ -49,6 +58,15 @@ class SpoutBerthSearchService:
     def config(self) -> RRFSearchConfig:
         """Return active RRF search configuration."""
         return self._config
+
+    @property
+    def outage_guard(self) -> SensorOutageGuardService:
+        """Return the bound sensor-outage adjudication service."""
+        return self._outage_guard
+
+    def bind_outage_guard(self, outage_guard: SensorOutageGuardService) -> None:
+        """Bind or replace the outage guard used for hard gates and risk bands."""
+        self._outage_guard = outage_guard
 
     @property
     def invalidated_count(self) -> int:
@@ -143,7 +161,8 @@ class SpoutBerthSearchService:
 
         cache_sig = (
             f"{query.query_id}:{query.canonical_grade}:{query.preferred_berth}:"
-            f"{query.min_tph}:{query.max_moisture_pct}:{query.window_start}:{query.window_end}:{query.top_k}"
+            f"{query.min_tph}:{query.max_moisture_pct}:{query.window_start}:{query.window_end}:"
+            f"{query.top_k}:early={int(query.early_strength_required)}"
         )
         cache_key = (lookup.epoch_id, self._config.config_hash, cache_sig)
         if use_cache and cache_key in self._query_cache:
@@ -156,10 +175,14 @@ class SpoutBerthSearchService:
                 cache_hit=True,
                 hits=cached.hits,
                 excluded=cached.excluded,
+                pre_quota_candidate_count=cached.pre_quota_candidate_count,
+                risk_summary=cached.risk_summary,
             )
 
         eligible: List[HopperIndexDoc] = []
         excluded: List[ExclusionRecord] = []
+        assessments: List[OutageAssessment] = []
+        assessment_by_id: Dict[str, OutageAssessment] = {}
 
         for hopper_id in sorted(lookup.docs.keys()):
             doc = lookup.docs[hopper_id]
@@ -169,6 +192,17 @@ class SpoutBerthSearchService:
                         hopper_id=hopper_id,
                         reason_code="EXCLUDED_GRADE_MISMATCH",
                         detail=f"expected {query.canonical_grade}, got {doc.canonical_grade}",
+                    )
+                )
+                continue
+            # Early-strength hard gate: an early-strength order can only take a
+            # hopper physically loaded with early-strength material.
+            if query.early_strength_required and not doc.is_early_strength:
+                excluded.append(
+                    ExclusionRecord(
+                        hopper_id=hopper_id,
+                        reason_code="EXCLUDED_EARLY_STRENGTH_MISMATCH",
+                        detail="early-strength order requires a hopper holding early-strength cement",
                     )
                 )
                 continue
@@ -199,6 +233,35 @@ class SpoutBerthSearchService:
                     )
                 )
                 continue
+            # Pre-ranking hard safety gates from remaining readings: OOD energy
+            # over surviving telemetry and baghouse differential-pressure headroom.
+            assessment = self._outage_guard.assess(doc)
+            assessments.append(assessment)
+            assessment_by_id[hopper_id] = assessment
+            if not assessment.schedulable:
+                if assessment.is_ood_rejected:
+                    excluded.append(
+                        ExclusionRecord(
+                            hopper_id=hopper_id,
+                            reason_code="EXCLUDED_OOD_REMAINING_READINGS",
+                            detail=(
+                                "out-of-distribution remaining telemetry "
+                                f"(energy={assessment.ood_energy:.4f}, missing={list(assessment.missing_fields)})"
+                            ),
+                        )
+                    )
+                else:
+                    excluded.append(
+                        ExclusionRecord(
+                            hopper_id=hopper_id,
+                            reason_code="EXCLUDED_BAGHOUSE_HEADROOM",
+                            detail=(
+                                "baghouse differential-pressure headroom "
+                                f"{assessment.baghouse_headroom_kpa:.3f} kPa below minimum"
+                            ),
+                        )
+                    )
+                continue
             conflicts = revoker.check_window_conflicts(hopper_id, req_slot, doc.booked_windows)
             if conflicts:
                 first = conflicts[0]
@@ -212,6 +275,8 @@ class SpoutBerthSearchService:
                 continue
             eligible.append(doc)
 
+        risk_summary = self._outage_guard.summarize(assessments)
+
         if not eligible:
             result = BerthSearchResult(
                 query_id=query.query_id,
@@ -221,6 +286,8 @@ class SpoutBerthSearchService:
                 cache_hit=False,
                 hits=(),
                 excluded=tuple(excluded),
+                pre_quota_candidate_count=0,
+                risk_summary=risk_summary.to_dict(),
             )
             if use_cache:
                 self._query_cache[cache_key] = result
@@ -256,6 +323,7 @@ class SpoutBerthSearchService:
                 + self._config.vector_weight / (k_rrf + r_vec)
                 + self._config.ips_weight / (k_rrf + r_ips)
             )
+            assessment = assessment_by_id.get(hid)
             fused_hits.append(
                 RetrievedHopperHit(
                     hopper_id=hid,
@@ -273,6 +341,10 @@ class SpoutBerthSearchService:
                     vector_rank=r_vec,
                     ips_rank=r_ips,
                     epoch_id=lookup.epoch_id,
+                    sensor_offline=assessment.sensor_offline if assessment else False,
+                    risk_level=assessment.risk_level if assessment else "RISK_NONE",
+                    missing_fields=assessment.missing_fields if assessment else (),
+                    is_early_strength=doc.is_early_strength,
                 )
             )
 
@@ -285,6 +357,8 @@ class SpoutBerthSearchService:
             cache_hit=False,
             hits=tuple(fused_hits[: max(1, query.top_k)]),
             excluded=tuple(excluded),
+            pre_quota_candidate_count=len(eligible),
+            risk_summary=risk_summary.to_dict(),
         )
         if use_cache:
             self._query_cache[cache_key] = result

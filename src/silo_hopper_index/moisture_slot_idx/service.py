@@ -6,6 +6,7 @@ import math
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from silo_hopper_index.hopper_delta_intake.contracts import HopperDeltaRecord
+from silo_hopper_index.hopper_delta_intake.service import detect_early_strength
 
 from .contracts import (
     HopperIndexDoc,
@@ -114,6 +115,13 @@ class MoistureSlotIndexService:
             head = float(item.get("silo_head_m", 16.0))
             raw_windows = item.get("booked_windows", [])
             windows = tuple((int(w[0]), int(w[1])) for w in raw_windows)  # type: ignore[index]
+            raw_grade = str(item.get("cement_grade", "PO42.5"))
+            explicit_early = item.get("is_early_strength")
+            early_strength = (
+                bool(explicit_early)
+                if explicit_early is not None
+                else detect_early_strength(raw_grade)
+            )
             doc = HopperIndexDoc(
                 hopper_id=str(item["hopper_id"]).upper(),
                 silo_id=str(item.get("silo_id", "SILO-01")).upper(),
@@ -133,6 +141,7 @@ class MoistureSlotIndexService:
                 historical_completion=float(item.get("historical_completion", 0.90)),
                 epoch_id=epoch_id,
                 config_hash=self._policy.config_hash,
+                is_early_strength=early_strength,
             )
             docs.append(doc)
         return self._commit_segment(epoch_id, f"seg-e{epoch_id}-base", docs)
@@ -180,6 +189,7 @@ class MoistureSlotIndexService:
                 historical_completion=delta.historical_completion,
                 epoch_id=epoch_id,
                 config_hash=self._policy.config_hash,
+                is_early_strength=delta.is_early_strength,
             )
             merged[delta.hopper_id] = doc
             changed_docs.append(doc)
@@ -214,6 +224,7 @@ class MoistureSlotIndexService:
                 historical_completion=doc.historical_completion,
                 epoch_id=epoch_id,
                 config_hash=self._policy.config_hash,
+                is_early_strength=doc.is_early_strength,
             )
             rebuilt_docs.append(updated)
             self._latest_records[updated.hopper_id] = updated

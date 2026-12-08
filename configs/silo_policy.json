@@ -23,6 +23,13 @@
     "temperature": 1.15,
     "min_baghouse_headroom_kpa": 0.4
   },
+  "outage_guard": {
+    "baghouse_dp_block_kpa": 2.6,
+    "min_baghouse_headroom_kpa": 0.4,
+    "outage_ood_energy_threshold": 6.2,
+    "outage_medium_energy": 2.5,
+    "low_silo_head_m": 10.0
+  },
   "rollback": {
     "auto_rollback_critical_count": 1,
     "auto_rollback_major_count": 2,

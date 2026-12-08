@@ -7,15 +7,24 @@ from .contracts import (
     IntakeBatchSummary,
     RawDeltaPayload,
 )
-from .service import GradeAliasDisjointSet, HopperDeltaIntakeService, parse_nullable_metric
+from .journal import DeltaEventJournal, JournalLookup
+from .service import (
+    GradeAliasDisjointSet,
+    HopperDeltaIntakeService,
+    detect_early_strength,
+    parse_nullable_metric,
+)
 
 __all__ = [
     "DEFAULT_NULL_SENTINELS",
+    "DeltaEventJournal",
     "DeltaQuarantineItem",
     "GradeAliasDisjointSet",
     "HopperDeltaIntakeService",
     "HopperDeltaRecord",
     "IntakeBatchSummary",
+    "JournalLookup",
     "RawDeltaPayload",
+    "detect_early_strength",
     "parse_nullable_metric",
 ]
